@@ -1020,6 +1020,10 @@ export type Database = {
         }
         Returns: number
       }
+      can_manage_team_avatar: {
+        Args: { _object_name: string; _user_id: string }
+        Returns: boolean
+      }
       cio_league_stages: {
         Args: never
         Returns: {

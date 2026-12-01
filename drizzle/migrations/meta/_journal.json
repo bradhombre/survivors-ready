@@ -64,6 +64,13 @@
       "when": 1791860136147,
       "tag": "0008_league_auto_scoring",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796097740687,
+      "tag": "0009_tighten_settings_and_avatars",
+      "breakpoints": true
     }
   ]
 }
