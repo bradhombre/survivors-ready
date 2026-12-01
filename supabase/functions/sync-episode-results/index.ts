@@ -105,12 +105,8 @@ Rules:
   return parsed.episodes as RawEpisode[];
 }
 
-async function notifyOwner(
-  supabase: SupabaseClient,
-  data: { season: number; episode: number; status: string; message: string }
-) {
-  const apiKey = Deno.env.get("CIO_TRACK_API_KEY");
-  if (!apiKey) return;
+/** The site owner's user id (their Customer.io profile id), or null. */
+async function ownerUserId(supabase: SupabaseClient): Promise<string | null> {
   const { data: owner } = await supabase
     .from("league_memberships")
     .select("user_id")
@@ -118,14 +114,54 @@ async function notifyOwner(
     .is("league_id", null)
     .limit(1)
     .maybeSingle();
-  if (!owner?.user_id) return;
-  const creds = btoa(`87d8fe6f98e8d1f436f8:${apiKey}`);
-  await fetch(`https://track.customer.io/api/v1/customers/${owner.user_id}/events`, {
+  return owner?.user_id ?? null;
+}
+
+const cioAuth = (apiKey: string) => `Basic ${btoa(`87d8fe6f98e8d1f436f8:${apiKey}`)}`;
+
+async function notifyOwner(
+  supabase: SupabaseClient,
+  data: { season: number; episode: number; status: string; message: string }
+) {
+  const apiKey = Deno.env.get("CIO_TRACK_API_KEY");
+  if (!apiKey) return;
+  const ownerId = await ownerUserId(supabase);
+  if (!ownerId) return;
+  await fetch(`https://track.customer.io/api/v1/customers/${ownerId}/events`, {
     method: "POST",
-    headers: { Authorization: `Basic ${creds}`, "Content-Type": "application/json" },
+    headers: { Authorization: cioAuth(apiKey), "Content-Type": "application/json" },
     body: JSON.stringify({ name: "episode_results_update", data: { ...data, admin_url: "https://survivorsready.com/admin" } }),
   }).catch(() => {});
 }
+
+/**
+ * Heartbeat for the "results checker is failing" alert. Every finished run stamps the site owner's
+ * Customer.io profile: results_checker_ok_at (unix seconds) after a run that worked, or
+ * results_checker_last_error after one that failed. A Customer.io segment ("ok_at more than 1 day
+ * ago") emails the owner. Customer.io does the watching, so the email still goes out when this
+ * whole backend is down and no run happens at all (Nov 2026: AI credits ran out for 16 days, then
+ * the backend was paused, and nothing told anyone).
+ */
+async function stampOwner(supabase: SupabaseClient, attrs: Record<string, string | number>) {
+  try {
+    const apiKey = Deno.env.get("CIO_TRACK_API_KEY");
+    if (!apiKey) return;
+    const ownerId = await ownerUserId(supabase);
+    if (!ownerId) return;
+    await fetch(`https://track.customer.io/api/v1/customers/${ownerId}`, {
+      method: "PUT",
+      headers: { Authorization: cioAuth(apiKey), "Content-Type": "application/json" },
+      body: JSON.stringify(attrs),
+    });
+  } catch (_e) {
+    // The alert is a safety net: never let it break a run
+  }
+}
+
+const failedAttrs = (started: Date, error: string) => ({
+  results_checker_last_error: error.slice(0, 200),
+  results_checker_error_at: Math.floor(started.getTime() / 1000),
+});
 
 /**
  * Test on a past season (site owner only). Reads both wikis for that season and replays it in
@@ -281,6 +317,7 @@ Deno.serve(async (req) => {
     }
     if (!facts.survivor_wiki) {
       await finishLog({ ok: false, summary: "Couldn't read the Survivor Wiki", details: { fetchNotes } });
+      await stampOwner(supabase, failedAttrs(started, `Couldn't read the Survivor Wiki (${fetchNotes.survivor_wiki || "no details"})`));
       return json({ ok: false, fetchNotes });
     }
 
@@ -423,6 +460,7 @@ Deno.serve(async (req) => {
         config: CONFIG,
       },
     });
+    await stampOwner(supabase, { results_checker_ok_at: Math.floor(started.getTime() / 1000) });
     return json({ ok: true, season, summary, decisions: decisions.map((d) => ({ episode: d.episode, action: d.action })) });
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
@@ -431,6 +469,7 @@ Deno.serve(async (req) => {
     } catch (_e) {
       // nothing else to do
     }
+    await stampOwner(supabase, failedAttrs(started, message));
     return json({ ok: false, error: message }, 500);
   }
 });
